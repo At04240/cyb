@@ -5,6 +5,8 @@ create table if not exists public.donnees_entreprise (
   modifie_le timestamptz not null default now()
 );
 
+grant select, insert, update on public.donnees_entreprise to authenticated;
+
 alter table public.donnees_entreprise enable row level security;
 
 create or replace function public.est_patron()
@@ -13,6 +15,14 @@ language sql
 stable
 as $$
   select coalesce((auth.jwt() -> 'app_metadata' ->> 'user_role') = 'patron', false);
+$$;
+
+create or replace function public.est_employe()
+returns boolean
+language sql
+stable
+as $$
+  select coalesce((auth.jwt() -> 'app_metadata' ->> 'user_role') = 'employe', false);
 $$;
 
 drop policy if exists "patron lecture totale" on public.donnees_entreprise;
@@ -39,7 +49,7 @@ create policy "employe lecture stock prix"
 on public.donnees_entreprise for select
 to authenticated
 using (
-  not public.est_patron()
+  public.est_employe()
   and categorie in ('stock', 'prix')
 );
 
@@ -48,6 +58,20 @@ create policy "employe insertion ventes"
 on public.donnees_entreprise for insert
 to authenticated
 with check (
-  not public.est_patron()
+  public.est_employe()
   and categorie = 'ventes'
 );
+
+do $$
+begin
+  if not exists (
+    select 1
+    from pg_publication_tables
+    where pubname = 'supabase_realtime'
+      and schemaname = 'public'
+      and tablename = 'donnees_entreprise'
+  ) then
+    alter publication supabase_realtime add table public.donnees_entreprise;
+  end if;
+end
+$$;

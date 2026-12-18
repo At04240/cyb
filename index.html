@@ -56,7 +56,7 @@ textarea{min-height:190px;resize:vertical;line-height:1.5}
 <div id="toast" role="status"></div>
 <script>
 (function(){
-var KEY='cs2',L,db=null,tab='caisse',sel=null,openP=null,qty=1,price=0,ads={},note='',cd=null,tmr,pushing=false;
+var KEY='cs2',L,db=null,tab='caisse',sel=null,openP=null,qty=1,price=0,ads={},note='',cd=null,tmr,pushing=false,syncError='',remoteConfigLoaded=false;
 function seed(){
 var S=[['Impression',100],['Copie',50],['Reliure',500],['Scan',300],['Plastification',500],['Saisie (par page)',500],['Photo d’identité',1000]];
 var P=[['Chargeurs',1,[['Incassable',500,10,3]]],['Écouteurs',1,[['Type 1',0,0,2]]],['Boissons',1,[['Coca',300,24,6],['Fanta',300,24,6],['Jus',300,12,4]]],['Eau en sachet',1,[['Sachet',50,40,15]]],['Papier A4 (rame)',0,[['Rame',0,10,3]]],['Encre / toner',0,[['Cartouche',0,2,1]]],['Pochettes plastification',0,[['Pochette',0,100,30]]],['Spirales reliure',0,[['Spirale',0,50,15]]]];
@@ -88,61 +88,104 @@ function who(s){return s.role==='patron'?'Patron':'Employé'}
 /* ---------- synchronisation ---------- */
 function pendN(){return Object.keys(L.pend).length+(L.cfgDirty?1:0)}
 function status(){var e=document.getElementById('st');if(!e)return;var n=pendN(),on=navigator.onLine&&db;
-e.innerHTML='<span>'+(on?(n?'● En ligne · envoi de '+n+' donnée(s)…':'● En ligne · tout est synchronisé'):'○ Hors ligne · '+(n?n+' donnée(s) en attente':'vous pouvez travailler'))+'</span><button class="ghost" data-auth="logout" style="padding:4px 7px;font-size:12px">'+(boss()?'Patron · Déconnexion':'Employé · Déconnexion')+'</button>'}
+e.innerHTML='<span>'+(syncError?'⚠ Synchronisation : '+esc(syncError):(on?(n?'● En ligne · envoi de '+n+' donnée(s)…':'● En ligne · tout est synchronisé'):'○ Hors ligne · '+(n?n+' donnée(s) en attente':'vous pouvez travailler')))+'</span><div class="row">'+(boss()?'<button class="ghost" data-act="sync-local" style="padding:4px 7px;font-size:12px">Migrer les données locales</button>':'')+'<button class="ghost" data-auth="logout" style="padding:4px 7px;font-size:12px">'+(boss()?'Patron · Déconnexion':'Employé · Déconnexion')+'</button></div>'}
 function tmo(p,ms){return Promise.race([p,new Promise(function(_,r){setTimeout(function(){r(new Error('t'))},ms)})])}
 async function push(){if(!db||pushing||!navigator.onLine)return;pushing=true;
 try{var ks=Object.keys(L.pend);
 for(var i=0;i<ks.length;i++){
 var key=ks[i],p=key.split('/'),store=p[0],id=p[1],stores={sales:L.sales,moves:L.moves,debts:L.debts,expenses:L.exps},o=stores[store]&&stores[store][id];
 if(!o){delete L.pend[key];continue}
-if(store==='moves'&&L.role==='employe'){delete L.pend[key];save();continue}
-var category=store==='moves'?'stock':(store==='sales'||store==='debts'||store==='expenses'?'ventes':'ventes');
+if(L.role==='employe'&&store==='moves'){delete L.pend[key];save();continue}
+if(L.role==='employe'&&store==='expenses'){syncError='Dépenses en attente : connectez-vous avec le compte Patron';continue}
+var category=store==='moves'?'stock':(store==='sales'||store==='debts'||store==='expenses'?'ventes':null);
+if(!category){console.error('Catégorie Supabase inconnue :',store);continue}
 var kind=store==='sales'?'sale':(store==='moves'?'move':(store==='debts'?'debt':'expense'));
 var row={id:category+'_'+id,categorie:category,contenu:{kind:kind,value:o},modifie_le:new Date().toISOString()};
 var query=db.from('donnees_entreprise');
 var res;
-if(category==='ventes'&&L.role==='employe'){
+if(L.role==='employe'&&(store==='sales'||store==='debts')){
 res=await tmo(query.insert(row),8000);
-}else if(category!=='ventes'||L.role==='patron'){
+if(res.error&&res.error.code==='23505')res.error=null;
+}else if(boss()){
 res=await tmo(query.upsert(row),8000);
 }else{
 continue;
 }
-if(!res.error){delete L.pend[key];save()}
+if(!res.error){delete L.pend[key];save();syncError=''}
+else{syncError=res.error.message;console.error('Erreur Supabase :',res.error.message)}
 }
 if(L.cfgDirty&&boss()){
 var row={id:'prix_config',categorie:'prix',contenu:{kind:'config',value:C()},modifie_le:new Date().toISOString()};
 var res=await tmo(db.from('donnees_entreprise').upsert(row),8000);
-if(!res.error){L.cfgDirty=false;save()}
+if(!res.error){L.cfgDirty=false;save();syncError=''}
+else{syncError=res.error.message;console.error('Erreur Supabase :',res.error.message)}
 }
-}catch(e){console.error('Synchronisation Supabase :',e)}
-pushing=false;status();return push}
+if(L.cfgDirty&&!boss())syncError='Configuration en attente : connectez-vous avec le compte Patron';
+}catch(e){syncError=e&&e.message?e.message:'Erreur inconnue';console.error('Synchronisation Supabase :',e)}
+if(!Object.keys(L.pend).length&&!L.cfgDirty)syncError='';
+pushing=false;status()}
 function soft(){alertCheck();var a=document.activeElement;if(a&&/INPUT|TEXTAREA|SELECT/.test(a.tagName)){status();return}render()}
 function mergeRow(row){
 var content=row.contenu||{},value=content.value,id=value&&value.id;
 var changed=false;
 if(content.kind==='sale'&&value&&!L.pend['sales/'+id]){
-L.sales[id]=value;changed=true;
-if(boss()&&value.vid&&!L.moves['sale-'+id]){addMove(value.vid,-value.qty,'sale','sale-'+id);changed=true}
+if(JSON.stringify(L.sales[id])!==JSON.stringify(value)){L.sales[id]=value;changed=true}
+if(boss()){
+if(value.vid&&!L.moves['sale-'+id])addMove(value.vid,-value.qty,'sale','sale-'+id);
+if(value.uv&&!L.moves['use-'+id])addMove(value.uv,-value.ud,'use','use-'+id);
+if(value.credit&&!L.debts['dsale-'+id]){
+var debtId='dsale-'+id;
+L.debts[debtId]={id:debtId,t:value.t,c:value.client,a:value.total,k:'debt',n:value.label||'',by:value.by,role:value.role};
+L.pend['debts/'+debtId]=1;
 }
-if(content.kind==='move'&&value&&!L.pend['moves/'+id]){L.moves[id]=value;changed=true}
-if(content.kind==='debt'&&value&&!L.pend['debts/'+id]){L.debts[id]=value;changed=true}
-if(content.kind==='expense'&&value&&!L.pend['expenses/'+id]){L.exps[id]=value;changed=true}
-if(content.kind==='config'&&value&&(value.v||0)>=(C().v||0)&&!L.cfgDirty){L.cfg=value;changed=true}
+if(value.void){
+if(value.vid&&!L.moves['void-'+id])addMove(value.vid,value.qty,'void','void-'+id);
+if(value.uv&&!L.moves['uvoid-'+id])addMove(value.uv,value.ud,'void','uvoid-'+id);
+if(value.credit&&!L.debts['dvoid-'+id])addDebt(value.client,-value.total,'void','Annulation','dvoid-'+id);
+}
+}
+}
+if(content.kind==='move'&&value&&!L.pend['moves/'+id]&&JSON.stringify(L.moves[id])!==JSON.stringify(value)){L.moves[id]=value;changed=true}
+if(content.kind==='debt'&&value&&!L.pend['debts/'+id]&&JSON.stringify(L.debts[id])!==JSON.stringify(value)){L.debts[id]=value;changed=true}
+if(content.kind==='expense'&&value&&!L.pend['expenses/'+id]&&JSON.stringify(L.exps[id])!==JSON.stringify(value)){L.exps[id]=value;changed=true}
+if(content.kind==='config'&&value){
+remoteConfigLoaded=true;
+if((value.v||0)>=(C().v||0)&&!L.cfgDirty){L.cfg=value;changed=true}
+}
 if(changed){save();soft()}
 }
 async function downloadSupabase(){
 if(!db||!navigator.onLine)return;
-var res=await tmo(db.from('donnees_entreprise').select('*'),8000);
-if(res.error)return console.error('Lecture Supabase :',res.error.message);
-(res.data||[]).forEach(mergeRow);
+var offset=0,rows=[];
+while(true){
+var res=await tmo(db.from('donnees_entreprise').select('*').order('id').range(offset,offset+999),8000);
+if(res.error){syncError=res.error.message;console.error('Lecture Supabase :',res.error.message);status();return}
+var batch=res.data||[];
+rows=rows.concat(batch);
+if(batch.length<1000)break;
+offset+=batch.length;
+}
+syncError='';
+rows.forEach(mergeRow);
+if(Object.keys(L.pend).length)await push();
+}
+async function migrerDonneesLocales(){
+if(!boss())return;
+await downloadSupabase();
+['sales','moves','debts','expenses'].forEach(function(store){
+var data=({sales:L.sales,moves:L.moves,debts:L.debts,expenses:L.exps})[store];
+Object.keys(data).forEach(function(id){L.pend[store+'/'+id]=1});
+});
+if(!remoteConfigLoaded)L.cfgDirty=true;
+save();await push();toast('Migration locale lancée');
 }
 async function startSync(){
 var url='https://gtuwlkmqjkiyhjyrhted.supabase.co';
 var key='sb_publishable_yP2jvp8jWXsvJ6wHEYZ1Sw_yhejxmWl';
-if(!window.supabase){console.error('Bibliothèque Supabase introuvable');render();return}
-try{db=window.supabase.createClient(url,key)}catch(e){console.error('Initialisation Supabase :',e);render();return}
+if(!window.supabase){syncError='Bibliothèque Supabase introuvable';console.error(syncError);render();return}
+try{db=window.supabase.createClient(url,key)}catch(e){syncError=e.message||'Initialisation Supabase impossible';console.error(syncError);render();return}
 var sessionRes=await db.auth.getSession();
+if(sessionRes.error){syncError=sessionRes.error.message;console.error('Session Supabase :',syncError)}
 await appliquerSession(sessionRes.data&&sessionRes.data.session);
 db.auth.onAuthStateChange(function(event,session){appliquerSession(session)});
 if(db.channel){
@@ -159,11 +202,13 @@ render();await downloadSupabase();await push();
 async function seConnecter(){
 if(!db)return;
 var email=document.getElementById('login-email').value.trim(),password=document.getElementById('login-pass').value;
+try{
 var res=await db.auth.signInWithPassword({email:email,password:password});
 if(res.error){toast('Identifiants incorrects : '+res.error.message);return}
 await appliquerSession(res.data.session);
+}catch(e){syncError=e.message||'Connexion impossible';console.error('Connexion Supabase :',e);render()}
 }
-async function seDeconnecter(){if(db)await db.auth.signOut();L.role=null;L.me='local';save();render()}
+async function seDeconnecter(){if(db){var res=await db.auth.signOut();if(res.error){toast('Déconnexion impossible : '+res.error.message);return}}L.role=null;L.me='local';save();render()}
 window.addEventListener('online',function(){push();status()});document.addEventListener('visibilitychange',function(){if(!document.hidden)alertCheck()});window.addEventListener('offline',status);
 
 var LC=[],CATS=['Électricité','Internet','Papier et encre','Loyer','Salaire','Transport','Achat stock','Autre'];
@@ -285,7 +330,7 @@ function render(){
 var T=boss()?[['caisse','🧾','Caisse'],['stock','📦','Stock'],['dettes','📒','Dettes'],['frais','💸','Frais'],['achats','📈','Prévoir'],['pubs','📢','Pubs'],['bilan','📊','Bilan']]:[['caisse','🧾','Caisse'],['stock','📦','Stock'],['dettes','📒','Dettes']];
 if(!T.some(function(t){return t[0]===tab}))tab='caisse';
 var app=document.getElementById('app');
-if(!L.role){app.innerHTML='<div class="card login"><form id="login-form"><h1>Connexion Entreprise</h1><p class="sub">Utilisez votre compte Patron ou Employé.</p><label for="login-email">Email</label><input type="email" id="login-email" autocomplete="username"><label for="login-pass">Mot de passe</label><input type="password" id="login-pass" autocomplete="current-password"><button type="submit" class="pri" data-auth="login">Se connecter</button></form></div>';document.getElementById('nav').innerHTML='';return}
+if(!L.role){app.innerHTML='<div class="card login"><form id="login-form"><h1>Connexion Entreprise</h1><p class="sub">Utilisez votre compte Patron ou Employé.</p>'+(syncError?'<p class="tag">'+esc(syncError)+'</p>':'')+'<label for="login-email">Email</label><input type="email" id="login-email" autocomplete="username"><label for="login-pass">Mot de passe</label><input type="password" id="login-pass" autocomplete="current-password"><button type="submit" class="pri" data-auth="login">Se connecter</button></form></div>';document.getElementById('nav').innerHTML='';return}
 app.innerHTML='<div id="st"></div>'+{caisse:caisse,stock:stock,dettes:dettes,frais:frais,achats:achats,pubs:pubs,bilan:bilan}[tab]();
 var badge=boss()?fcast().length+dueTodos().length:0;
 document.getElementById('nav').innerHTML=T.map(function(t){return '<button data-tab="'+t[0]+'" class="'+(tab===t[0]?'on':'')+'"><i>'+t[1]+'</i>'+t[2]+(t[0]==='achats'&&badge?' ('+badge+')':'')+'</button>'}).join('');status();alertCheck()}
@@ -293,7 +338,7 @@ document.getElementById('nav').innerHTML=T.map(function(t){return '<button data-
 function updTot(){var t=document.getElementById('tot');if(t)t.textContent=F(price*qty)}
 function findV(id){var r=null;allVars().forEach(function(x){if(x.v.id===id)r=x});return r}
 document.addEventListener('click',function(e){
-var el=e.target.closest('[data-tab],[data-svc],[data-prod],[data-var],[data-q],[data-act],[data-void],[data-delp],[data-delv],[data-dels],[data-addv],[data-restock],[data-tick],[data-deltodo],[data-chip],[data-ad],[data-go],[data-role],[data-paydebt],[data-delx],[data-fpay],[data-fdel],[data-auth]');
+var el=e.target.closest('[data-tab],[data-svc],[data-prod],[data-var],[data-q],[data-act],[data-void],[data-delp],[data-delv],[data-dels],[data-addv],[data-restock],[data-tick],[data-deltodo],[data-chip],[data-ad],[data-go],[data-paydebt],[data-delx],[data-fpay],[data-fdel],[data-auth]');
 if(!el)return;var D=el.dataset,c=C();
 if(D.auth==='login'){seConnecter();return}
 if(D.auth==='logout'){seDeconnecter();return}
@@ -318,6 +363,7 @@ if(D.delx){var xx=L.exps[D.delx];if(xx){xx.void=true;L.pend['expenses/'+xx.id]=1
 if(D.fpay){var ff=(c.fixed||[]).filter(function(f){return f.id===D.fpay})[0];if(ff){addExp(ff.cat,ff.label||'',ff.amt,{fid:ff.id,mk:mk()});save();push();render();toast('Charge payée')}return}
 if(D.fdel){if(cd!=='f'+D.fdel){cd='f'+D.fdel;render();return}c.fixed=(c.fixed||[]).filter(function(f){return f.id!==D.fdel});cd=null;cfgSave();render();return}
 var a=D.act;
+if(a==='sync-local'){migrerDonneesLocales();return}
 if(a==='addfix'){var fa=parseFloat(document.getElementById('fa').value)||0,fd=Math.min(31,Math.max(1,parseInt(document.getElementById('fd').value)||1));if(fa<=0){toast('Entrez le montant');return}c.fixed=c.fixed||[];c.fixed.push({id:'f'+uid(),cat:document.getElementById('fc').value,label:'',amt:fa,day:fd});cfgSave();render();toast('Charge fixe ajoutée');return}
 if(a==='adddebt'){var dn=document.getElementById('dn').value.trim(),da=parseFloat(document.getElementById('da').value)||0;if(!dn||da<=0){toast('Entrez le client et le montant');return}addDebt(dn,da,'debt',document.getElementById('dno').value.trim());save();push();render();toast('Dette enregistrée');return}
 if(a==='addexp'){var ea=parseFloat(document.getElementById('ea').value)||0;if(ea<=0){toast('Entrez le montant');return}var xid=uid();L.exps[xid]={id:xid,t:Date.now(),cat:document.getElementById('ec').value,label:document.getElementById('ed').value.trim(),amt:ea,by:L.me,role:L.role};L.pend['expenses/'+xid]=1;save();push();render();toast('Dépense enregistrée');return}
