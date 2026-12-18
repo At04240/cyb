@@ -46,7 +46,9 @@ nav i{display:block;font-style:normal;font-size:18px}
 #toast.show{opacity:1}
 textarea{min-height:190px;resize:vertical;line-height:1.5}
 .chips{display:flex;flex-wrap:wrap;gap:6px}.chips button{padding:6px 10px;font-size:13px;border-radius:20px}
+.login{max-width:360px;margin:80px auto}.login input{margin:6px 0}.login .pri{width:100%;margin-top:8px;text-align:center}
 </style>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
 </head>
 <body>
 <main id="app"></main>
@@ -86,28 +88,82 @@ function who(s){return s.role==='patron'?'Patron':'Employé'}
 /* ---------- synchronisation ---------- */
 function pendN(){return Object.keys(L.pend).length+(L.cfgDirty?1:0)}
 function status(){var e=document.getElementById('st');if(!e)return;var n=pendN(),on=navigator.onLine&&db;
-e.innerHTML='<span>'+(on?(n?'● En ligne · envoi de '+n+' donnée(s)…':'● En ligne · tout est synchronisé'):'○ Hors ligne · '+(n?n+' donnée(s) en attente':'vous pouvez travailler'))+'</span><b>'+(boss()?'Patron':'Employé')+'</b>'}
+e.innerHTML='<span>'+(on?(n?'● En ligne · envoi de '+n+' donnée(s)…':'● En ligne · tout est synchronisé'):'○ Hors ligne · '+(n?n+' donnée(s) en attente':'vous pouvez travailler'))+'</span><button class="ghost" data-auth="logout" style="padding:4px 7px;font-size:12px">'+(boss()?'Patron · Déconnexion':'Employé · Déconnexion')+'</button>'}
 function tmo(p,ms){return Promise.race([p,new Promise(function(_,r){setTimeout(function(){r(new Error('t'))},ms)})])}
 async function push(){if(!db||pushing||!navigator.onLine)return;pushing=true;
 try{var ks=Object.keys(L.pend);
-for(var i=0;i<ks.length;i++){var p=ks[i].split('/'),o=({sales:L.sales,moves:L.moves,debts:L.debts,expenses:L.exps})[p[0]][p[1]];
-if(!o){delete L.pend[ks[i]];continue}
-await tmo(db.doc(ks[i]).set(o),8000);delete L.pend[ks[i]];save();status()}
-if(L.cfgDirty&&boss()){await tmo(db.doc('config/main').set({v:C().v,json:JSON.stringify(C())}),8000);L.cfgDirty=false;save()}
-}catch(e){}pushing=false;status()}
+for(var i=0;i<ks.length;i++){
+var key=ks[i],p=key.split('/'),store=p[0],id=p[1],stores={sales:L.sales,moves:L.moves,debts:L.debts,expenses:L.exps},o=stores[store]&&stores[store][id];
+if(!o){delete L.pend[key];continue}
+if(store==='moves'&&L.role==='employe'){delete L.pend[key];save();continue}
+var category=store==='moves'?'stock':(store==='sales'||store==='debts'||store==='expenses'?'ventes':'ventes');
+var kind=store==='sales'?'sale':(store==='moves'?'move':(store==='debts'?'debt':'expense'));
+var row={id:category+'_'+id,categorie:category,contenu:{kind:kind,value:o},modifie_le:new Date().toISOString()};
+var query=db.from('donnees_entreprise');
+var res;
+if(category==='ventes'&&L.role==='employe'){
+res=await tmo(query.insert(row),8000);
+}else if(category!=='ventes'||L.role==='patron'){
+res=await tmo(query.upsert(row),8000);
+}else{
+continue;
+}
+if(!res.error){delete L.pend[key];save()}
+}
+if(L.cfgDirty&&boss()){
+var row={id:'prix_config',categorie:'prix',contenu:{kind:'config',value:C()},modifie_le:new Date().toISOString()};
+var res=await tmo(db.from('donnees_entreprise').upsert(row),8000);
+if(!res.error){L.cfgDirty=false;save()}
+}
+}catch(e){console.error('Synchronisation Supabase :',e)}
+pushing=false;status();return push}
 function soft(){alertCheck();var a=document.activeElement;if(a&&/INPUT|TEXTAREA|SELECT/.test(a.tagName)){status();return}render()}
-function listen(name,store){db.collection(name).onSnapshot(function(s){var ch=false;
-s.docs.forEach(function(d){var x=d.data();if(x&&!L.pend[name+'/'+d.id]){L[store][d.id]=x;ch=true}});if(ch){save();soft()}},function(){})}
+function mergeRow(row){
+var content=row.contenu||{},value=content.value,id=value&&value.id;
+var changed=false;
+if(content.kind==='sale'&&value&&!L.pend['sales/'+id]){
+L.sales[id]=value;changed=true;
+if(boss()&&value.vid&&!L.moves['sale-'+id]){addMove(value.vid,-value.qty,'sale','sale-'+id);changed=true}
+}
+if(content.kind==='move'&&value&&!L.pend['moves/'+id]){L.moves[id]=value;changed=true}
+if(content.kind==='debt'&&value&&!L.pend['debts/'+id]){L.debts[id]=value;changed=true}
+if(content.kind==='expense'&&value&&!L.pend['expenses/'+id]){L.exps[id]=value;changed=true}
+if(content.kind==='config'&&value&&(value.v||0)>=(C().v||0)&&!L.cfgDirty){L.cfg=value;changed=true}
+if(changed){save();soft()}
+}
+async function downloadSupabase(){
+if(!db||!navigator.onLine)return;
+var res=await tmo(db.from('donnees_entreprise').select('*'),8000);
+if(res.error)return console.error('Lecture Supabase :',res.error.message);
+(res.data||[]).forEach(mergeRow);
+}
 async function startSync(){
-try{var u=await claude.use('user');if(u){var o=await u.isOwner();L.role=o?'patron':'employe';try{L.me=(await u.id())||'local'}catch(e){}save()}}catch(e){}
-try{db=await claude.use('db')}catch(e){db=null}
+var url='https://gtuwlkmqjkiyhjyrhted.supabase.co';
+var key='sb_publishable_yP2jvp8jWXsvJ6wHEYZ1Sw_yhejxmWl';
+if(!window.supabase){console.error('Bibliothèque Supabase introuvable');render();return}
+try{db=window.supabase.createClient(url,key)}catch(e){console.error('Initialisation Supabase :',e);render();return}
+var sessionRes=await db.auth.getSession();
+await appliquerSession(sessionRes.data&&sessionRes.data.session);
+db.auth.onAuthStateChange(function(event,session){appliquerSession(session)});
+if(db.channel){
+db.channel('changements-entreprise').on('postgres_changes',{event:'*',schema:'public',table:'donnees_entreprise'},function(){downloadSupabase()}).subscribe();
+}
+push();downloadSupabase();setInterval(push,20000);setInterval(alertCheck,60000)}
+async function appliquerSession(session){
+if(!session){L.role=null;L.me='local';save();render();return}
+L.role=session.user.app_metadata&&session.user.app_metadata.user_role==='patron'?'patron':'employe';
+L.me=session.user.id||'local';save();
 if(boss()&&!L.init){for(var k in SD.ini)if(SD.ini[k])addMove(k,SD.ini[k],'init','init-'+k);L.init=true;save()}
-render();if(!db)return;
-listen('sales','sales');listen('moves','moves');listen('debts','debts');if(boss())listen('expenses','exps');
-db.doc('config/main').onSnapshot(function(sn){
-if(sn.exists){var r=sn.data();if(r&&(r.v||0)>(C().v||0)&&!L.cfgDirty){try{L.cfg=JSON.parse(r.json);save();soft()}catch(e){}}}
-else if(boss()&&!sn.metadata.fromCache&&!L.cfgDirty){C().v=Date.now();L.cfgDirty=true;save();push()}},function(){});
-push();setInterval(push,20000);setInterval(alertCheck,60000)}
+render();await downloadSupabase();await push();
+}
+async function seConnecter(){
+if(!db)return;
+var email=document.getElementById('login-email').value.trim(),password=document.getElementById('login-pass').value;
+var res=await db.auth.signInWithPassword({email:email,password:password});
+if(res.error){toast('Identifiants incorrects : '+res.error.message);return}
+await appliquerSession(res.data.session);
+}
+async function seDeconnecter(){if(db)await db.auth.signOut();L.role=null;L.me='local';save();render()}
 window.addEventListener('online',function(){push();status()});document.addEventListener('visibilitychange',function(){if(!document.hidden)alertCheck()});window.addEventListener('offline',status);
 
 var LC=[],CATS=['Électricité','Internet','Papier et encre','Loyer','Salaire','Transport','Achat stock','Autre'];
@@ -165,7 +221,7 @@ h+='<h2>Que vend-on ?</h2><div class="grid">'+C().services.map(function(s){retur
 var op=openP&&C().products.filter(function(p){return p.id===openP})[0];
 if(op)h+='<div class="card" style="margin-top:10px"><b>'+esc(op.name)+' : choisir le modèle</b><div class="grid" style="margin-top:8px">'+op.variants.map(function(v){var q=qtyOf(v.id);return '<button class="t'+(sel&&sel.id===v.id?' on':'')+'" data-var="'+op.id+':'+v.id+'"'+(q<=0?' disabled style="opacity:.5"':'')+'><b>'+esc(v.name)+'</b><span>'+(v.price?F(v.price):'prix à saisir')+' · reste '+R(q)+'</span></button>'}).join('')+'</div></div>';
 if(sel)h+='<div class="card" style="margin-top:10px"><b>'+esc(sel.label)+'</b><div class="row" style="margin:10px 0"><div style="flex:1"><label for="pp">Prix unitaire (F)</label><input id="pp" type="number" inputmode="numeric" min="0" value="'+price+'"></div><div class="step"><label>Quantité</label><div class="row"><button data-q="-1" aria-label="Moins">−</button><input id="qq" type="number" inputmode="numeric" min="1" value="'+qty+'"><button data-q="1" aria-label="Plus">+</button></div></div></div>'+creditBox()+'<div class="row sp"><div class="big" id="tot">'+F(price*qty)+'</div><button class="pri" data-act="pay">Encaisser</button></div></div>';
-h+='<h2>'+(boss()?'Ventes d’aujourd’hui':'Mes ventes d’aujourd’hui')+'</h2><div class="card">'+(ts.length?ts.slice().reverse().map(function(s){return '<div class="item row sp"><div class="'+(s.void?'void':'')+'">'+esc(s.label)+' ×'+s.qty+'<div class="sub" style="margin:0">'+new Date(s.t).toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'})+(boss()?' · '+who(s):'')+(s.void?' · annulée':'')+(s.credit?' · crédit : '+esc(s.client):'')+'</div></div><div class="row"><b class="'+(s.void?'void':'')+'">'+F(s.total)+'</b>'+(s.void?'':'<button class="ghost dng" data-void="'+s.id+'" aria-label="Annuler cette vente">✕</button>')+'</div></div>'}).join(''):'<div class="sub" style="margin:0">Aucune vente. Touchez un article pour commencer.</div>')+'</div>';
+h+='<h2>'+(boss()?'Ventes d’aujourd’hui':'Mes ventes d’aujourd’hui')+'</h2><div class="card">'+(ts.length?ts.slice().reverse().map(function(s){return '<div class="item row sp"><div class="'+(s.void?'void':'')+'">'+esc(s.label)+' ×'+s.qty+'<div class="sub" style="margin:0">'+new Date(s.t).toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'})+(boss()?' · '+who(s):'')+(s.void?' · annulée':'')+(s.credit?' · crédit : '+esc(s.client):'')+'</div></div><div class="row"><b class="'+(s.void?'void':'')+'">'+F(s.total)+'</b>'+(s.void||!boss()?'':'<button class="ghost dng" data-void="'+s.id+'" aria-label="Annuler cette vente">✕</button>')+'</div></div>'}).join(''):'<div class="sub" style="margin:0">Aucune vente. Touchez un article pour commencer.</div>')+'</div>';
 return h}
 
 function stock(){
@@ -229,7 +285,7 @@ function render(){
 var T=boss()?[['caisse','🧾','Caisse'],['stock','📦','Stock'],['dettes','📒','Dettes'],['frais','💸','Frais'],['achats','📈','Prévoir'],['pubs','📢','Pubs'],['bilan','📊','Bilan']]:[['caisse','🧾','Caisse'],['stock','📦','Stock'],['dettes','📒','Dettes']];
 if(!T.some(function(t){return t[0]===tab}))tab='caisse';
 var app=document.getElementById('app');
-if(!L.role){app.innerHTML='<h1>Qui êtes-vous ?</h1><p class="sub">Connexion non reconnue. Choisissez votre profil sur cet appareil.</p><div class="grid"><button class="pri" data-role="patron">Je suis le patron</button><button class="pri" data-role="employe">Je suis l’employé</button></div>';document.getElementById('nav').innerHTML='';return}
+if(!L.role){app.innerHTML='<div class="card login"><form id="login-form"><h1>Connexion Entreprise</h1><p class="sub">Utilisez votre compte Patron ou Employé.</p><label for="login-email">Email</label><input type="email" id="login-email" autocomplete="username"><label for="login-pass">Mot de passe</label><input type="password" id="login-pass" autocomplete="current-password"><button type="submit" class="pri" data-auth="login">Se connecter</button></form></div>';document.getElementById('nav').innerHTML='';return}
 app.innerHTML='<div id="st"></div>'+{caisse:caisse,stock:stock,dettes:dettes,frais:frais,achats:achats,pubs:pubs,bilan:bilan}[tab]();
 var badge=boss()?fcast().length+dueTodos().length:0;
 document.getElementById('nav').innerHTML=T.map(function(t){return '<button data-tab="'+t[0]+'" class="'+(tab===t[0]?'on':'')+'"><i>'+t[1]+'</i>'+t[2]+(t[0]==='achats'&&badge?' ('+badge+')':'')+'</button>'}).join('');status();alertCheck()}
@@ -237,9 +293,10 @@ document.getElementById('nav').innerHTML=T.map(function(t){return '<button data-
 function updTot(){var t=document.getElementById('tot');if(t)t.textContent=F(price*qty)}
 function findV(id){var r=null;allVars().forEach(function(x){if(x.v.id===id)r=x});return r}
 document.addEventListener('click',function(e){
-var el=e.target.closest('[data-tab],[data-svc],[data-prod],[data-var],[data-q],[data-act],[data-void],[data-delp],[data-delv],[data-dels],[data-addv],[data-restock],[data-tick],[data-deltodo],[data-chip],[data-ad],[data-go],[data-role],[data-paydebt],[data-delx],[data-fpay],[data-fdel]');
+var el=e.target.closest('[data-tab],[data-svc],[data-prod],[data-var],[data-q],[data-act],[data-void],[data-delp],[data-delv],[data-dels],[data-addv],[data-restock],[data-tick],[data-deltodo],[data-chip],[data-ad],[data-go],[data-role],[data-paydebt],[data-delx],[data-fpay],[data-fdel],[data-auth]');
 if(!el)return;var D=el.dataset,c=C();
-if(D.role){L.role=D.role;save();if(boss()&&!L.init){for(var k in SD.ini)if(SD.ini[k])addMove(k,SD.ini[k],'init','init-'+k);L.init=true;save()}render();push();return}
+if(D.auth==='login'){seConnecter();return}
+if(D.auth==='logout'){seDeconnecter();return}
 if(D.go){e.preventDefault();tab=D.go;render();return}
 if(D.tab){tab=D.tab;cd=null;window.scrollTo(0,0);render();return}
 if(D.svc){var s=c.services.filter(function(x){return x.id===D.svc})[0];sel={id:s.id,label:s.name,service:true};price=s.price;qty=1;openP=null;render();return}
@@ -280,6 +337,7 @@ if(a==='addtodo'){var tx=document.getElementById('tt').value.trim();if(!tx){toas
 if(a==='copyad'){var ta=document.getElementById('adt');ta.select();var ok=false;try{ok=document.execCommand('copy')}catch(x){}
 if(navigator.clipboard)navigator.clipboard.writeText(ta.value).then(function(){toast('Texte copié')},function(){toast(ok?'Texte copié':'Sélectionnez et copiez')});else toast(ok?'Texte copié':'Sélectionnez et copiez')}
 });
+document.addEventListener('submit',function(e){if(e.target.id==='login-form'){e.preventDefault();seConnecter()}});
 document.addEventListener('input',function(e){if(e.target.id==='pp'){price=parseFloat(e.target.value)||0;updTot()}if(e.target.id==='qq'){qty=Math.max(1,parseInt(e.target.value)||1);updTot()}if(e.target.id==='medeps'){var me=Math.max(1,parseInt(e.target.value)||1),mt=document.getElementById('medtotal');if(mt)mt.textContent=F(me*25)}});
 document.addEventListener('change',function(e){var t=e.target,D=t.dataset,c=C();
 if(D.su){var sv2=c.services.filter(function(x){return x.id===D.id})[0];sv2.use=sv2.use||{v:'',n:1};if(D.su==='v')sv2.use.v=t.value;else sv2.use.n=parseFloat(t.value)||1;cfgSave();render()}
